@@ -94,6 +94,22 @@ target_sources(vita3k_libretro PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/libretro_bund
 # target, is seen only in the directory that found it
 target_link_libraries(vita3k_libretro PRIVATE crypto)
 
+# PS Vita game card OREs (oxyromon's format), read with libsmelt, the reader in
+# oxyromon's crates/smelt-rs, built first with cargo build --release there
+option(ORE "Play PS Vita game card OREs, with libsmelt" OFF)
+set(SMELT_DIR "" CACHE PATH "oxyromon's crates/smelt-rs, libsmelt built in it")
+if(ORE)
+	if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		message(FATAL_ERROR "ORE: only Linux builds link libsmelt for now")
+	endif()
+	if(NOT EXISTS "${SMELT_DIR}/target/release/libsmelt.a")
+		message(FATAL_ERROR "ORE: no libsmelt.a in SMELT_DIR/target/release: build it with cargo build --release in crates/smelt-rs")
+	endif()
+	target_compile_definitions(vita3k_libretro PRIVATE HAVE_ORE)
+	target_include_directories(vita3k_libretro PRIVATE "${SMELT_DIR}/include")
+	target_link_libraries(vita3k_libretro PRIVATE "${SMELT_DIR}/target/release/libsmelt.a" pthread dl m rt util)
+endif()
+
 # The commit of this repository the core is built from, for the log: testers'
 # logs then say which build they come from
 execute_process(

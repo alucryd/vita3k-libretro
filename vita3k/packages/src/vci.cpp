@@ -107,8 +107,8 @@ static bool find_gro0(const SceMbr &mbr, uint64_t &offset, uint64_t &size) {
     return false;
 }
 
-// Build a NoNpDrm work.bin from the on-card RIF + derived klicensee.
-static void write_nonpdrm_license(const SceNpDrmLicense &old_license, const uint8_t klicensee[0x10], const fs::path &work_bin_path) {
+// The NoNpDrm license (a work.bin) of the game the on-card RIF is for, with the derived klicensee.
+static SceNpDrmLicense nonpdrm_license(const SceNpDrmLicense &old_license, const uint8_t klicensee[0x10]) {
     SceNpDrmLicense lic{};
     lic.aid = 0x0123456789ABCDEFLL;
     lic.version = byte_swap<uint16_t>(1);
@@ -121,10 +121,25 @@ static void write_nonpdrm_license(const SceNpDrmLicense &old_license, const uint
     lic.sku_flag = static_cast<int32_t>(byte_swap<uint32_t>((sku == 1 || sku == 3) ? 3u : 0u));
     memcpy(lic.content_id, old_license.content_id, sizeof(lic.content_id));
     memcpy(lic.key, klicensee, sizeof(lic.key));
+    return lic;
+}
 
+static void write_nonpdrm_license(const SceNpDrmLicense &old_license, const uint8_t klicensee[0x10], const fs::path &work_bin_path) {
+    const SceNpDrmLicense lic = nonpdrm_license(old_license, klicensee);
     fs::create_directories(work_bin_path.parent_path());
     std::ofstream out(work_bin_path, std::ios::binary);
     out.write(reinterpret_cast<const char *>(&lic), sizeof(lic));
+}
+
+bool vci_nonpdrm_license(const uint8_t cart_secret[0x20], const uint8_t card_rif[0x200], uint8_t out[0x200]) {
+    SceNpDrmLicense card_license;
+    memcpy(&card_license, card_rif, sizeof(card_license));
+    uint8_t klicensee[0x10];
+    if (!decrypt_klicensee(cart_secret, card_license, klicensee))
+        return false;
+    const SceNpDrmLicense lic = nonpdrm_license(card_license, klicensee);
+    memcpy(out, &lic, sizeof(lic));
+    return true;
 }
 
 bool install_vci(const fs::path &vci_path, EmuEnvState &emuenv, const std::function<void(float)> &progress_callback) {

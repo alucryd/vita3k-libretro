@@ -95,4 +95,9 @@ static_assert(sizeof(VciBindData) == 0x90);
 // The on-card RIF and the NoNpDrm work.bin both use SceNpDrmLicense (license.h),
 static_assert(sizeof(SceNpDrmLicense) == 0x200);
 
+// The NoNpDrm license of the game a card's RIF is for, its klicensee bound to the
+// card's secret (SHA-256 of its CMD56 keys): what a card's game is decrypted with.
+// Licenses as their 0x200 bytes, for code that sees psvpfstools' SceNpDrmLicense
+bool vci_nonpdrm_license(const uint8_t cart_secret[0x20], const uint8_t card_rif[0x200], uint8_t out[0x200]);
+
 bool install_vci(const fs::path &vci_path, EmuEnvState &emuenv, const std::function<void(float)> &progress_callback = nullptr);

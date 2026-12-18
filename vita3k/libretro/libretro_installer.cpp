@@ -3151,6 +3151,74 @@ static GameInstallResult handle_folder_content(const fs::path &game_path, const 
     return result;
 }
 
+#ifdef HAVE_ORE
+// A PS Vita game card's ORE: its game run without installing it, or installed, as a
+// PKG's is, with the license made from the card's when the ORE keeps it encrypted
+static GameInstallResult handle_ore_game(const fs::path &ore_path, const fs::path &pref_path, int sys_lang, bool run_pkg) {
+    GameInstallResult result;
+    lazy_pkg::PkgInfo info;
+    if (!lazy_pkg::pkg_info(ore_path, info) || info.category.find("gd") == std::string::npos) {
+        lr_log(RETRO_LOG_ERROR, "%s holds no PS Vita game\n", ore_path.generic_string().c_str());
+        lr_msg(lr_text("msg_archive_no_content"), 300);
+        return result;
+    }
+    std::string license, error;
+    if (!lazy_pkg::ore_license(ore_path, license, error)) {
+        lr_log(RETRO_LOG_ERROR, "%s: %s\n", ore_path.generic_string().c_str(), error.c_str());
+        lr_msg(lr_text("msg_game_no_license"), 600);
+        return result;
+    }
+    const std::string zrif = license.empty() ? std::string() : zrif_of_license(license, pref_path);
+    result.title_id = info.title_id;
+    result.title = info.title;
+    result.category = info.category;
+    note_content_kind(result.category);
+    result.content_id = info.content_id;
+
+    const fs::path app_path = pref_path / "ux0" / "app" / info.title_id;
+    const ContentPlan plan = plan_content(ore_path, info.title_id, pref_path, run_pkg);
+    if (plan.reinstall_game)
+        fs::remove_all(app_path);
+    const bool installed = fs::exists(app_path / "eboot.bin");
+
+    if (run_pkg && !installed) {
+        install_step("msg_preparing_title");
+        mark_lazy_run(pref_path, info.title_id);
+        if (lazy_pkg::mount_ore(ore_path, app_path, zrif, error)) {
+            write_license(pref_path, info.title_id, info.content_id, zrif);
+            if (!apply_content(plan, info.title_id, zrif, pref_path, sys_lang, true)) {
+                lazy_pkg::unmount();
+                fs::remove(lazy_marker(pref_path, info.title_id));
+                return GameInstallResult{};
+            }
+            result.success = true;
+            return result;
+        }
+        fs::remove(lazy_marker(pref_path, info.title_id));
+        if (error.rfind(lazy_pkg::NO_ROOM, 0) == 0) {
+            lr_log(RETRO_LOG_ERROR, "%s: %s\n", ore_path.generic_string().c_str(), error.c_str());
+            lr_msg(lr_textf("msg_not_started", error).c_str(), 600);
+            return GameInstallResult{};
+        }
+        lr_log(RETRO_LOG_WARN, "ORE: cannot run %s without installing it (%s), installing it instead\n",
+            ore_path.generic_string().c_str(), error.c_str());
+    }
+
+    if (!installed) {
+        install_step("msg_installing_title");
+        if (!lazy_pkg::install(ore_path, app_path, zrif, error)) {
+            lr_log(RETRO_LOG_ERROR, "Could not install %s: %s\n", ore_path.generic_string().c_str(), error.c_str());
+            lr_msg(lr_textf("msg_not_started", error).c_str(), 600);
+            return GameInstallResult{};
+        }
+        write_license(pref_path, info.title_id, info.content_id, zrif);
+    }
+    apply_content(plan, info.title_id, zrif, pref_path, sys_lang, false);
+    result.success = true;
+    return result;
+}
+#endif
+
 static GameInstallResult install_or_open(const fs::path &game_path, const fs::path &pref_path, int sys_lang, bool run_pkg) {
     GameInstallResult result;
 
@@ -3186,6 +3254,10 @@ static GameInstallResult install_or_open(const fs::path &game_path, const fs::pa
     lr_log(RETRO_LOG_DEBUG, "Game file extension: %s\n", extension.c_str());
     if (extension == ".pkg")
         return handle_pkg_game(game_path, pref_path, sys_lang, run_pkg);
+#ifdef HAVE_ORE
+    if (lazy_pkg::is_ore(game_path))
+        return handle_ore_game(game_path, pref_path, sys_lang, run_pkg);
+#endif
     if (extension != ".vpk" && extension != ".zip") {
         // Maybe it's an eboot.bin directly - check parent folder
         if (game_path.filename() == "eboot.bin") {

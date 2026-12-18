@@ -27,6 +27,13 @@
 
 #include <openssl/evp.h>
 
+#ifdef HAVE_ORE
+#include <smelt.h>
+
+// packages/vci.h's: that header's SceNpDrmLicense clashes with psvpfstools' typedef
+bool vci_nonpdrm_license(const uint8_t cart_secret[0x20], const uint8_t card_rif[0x200], uint8_t out[0x200]);
+#endif
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -551,6 +558,127 @@ private:
     std::mutex m_mutex;
 };
 
+#ifdef HAVE_ORE
+// A PS Vita game card's ORE (oxyromon's format): the game, app/<title id>/ of the
+// card's game partition, as libsmelt's tree gives it. Decrypted already where the ORE
+// stores it so, without its sce_pfs; as the card holds it otherwise, sce_pfs and all,
+// decrypted then with the license made from the card's (license())
+class OreReader final : public Source {
+public:
+    ~OreReader() override { smelt_close(m_ingot); }
+
+    bool open(const fs::path &path, std::string &error) {
+        if (smelt_open(fs_utils::path_to_utf8(path).c_str(), nullptr, &m_ingot) != SMELT_OK) {
+            error = std::string("cannot open the ORE: ") + smelt_last_error();
+            return false;
+        }
+        char platform[32];
+        std::size_t len = sizeof(platform);
+        if (smelt_platform(m_ingot, platform, &len) != SMELT_OK || std::string_view(platform) != "vita") {
+            error = "not a PS Vita game card's ORE";
+            return false;
+        }
+        std::size_t count = 0;
+        smelt_tree_count(m_ingot, &count);
+        std::uint64_t offset = 0;
+        for (std::size_t i = 0; i < count; i++) {
+            char name[1024];
+            std::size_t name_len = sizeof(name);
+            std::uint64_t size = 0;
+            std::uint8_t dir = 0;
+            if (smelt_tree_at(m_ingot, i, name, &name_len, &size, &dir) != SMELT_OK)
+                continue;
+            const std::string path_in(name);
+            if (!dir && m_license == SIZE_MAX && path_in.starts_with("license/app/"))
+                m_license = i;
+            // app/<title id>/ and what it holds, the first title's only, as the card has one
+            const std::size_t slash = path_in.find('/', 4);
+            if (!path_in.starts_with("app/") || slash == std::string::npos)
+                continue;
+            if (m_prefix.empty())
+                m_prefix = path_in.substr(0, slash + 1);
+            if (!path_in.starts_with(m_prefix))
+                continue;
+            Entry e;
+            e.name = path_in.substr(m_prefix.size());
+            e.directory = dir != 0;
+            e.offset = offset;
+            e.size = e.directory ? 0 : size;
+            offset += e.size;
+            if (e.size)
+                m_with_data.push_back(m_entries.size());
+            m_entries.push_back(std::move(e));
+            m_indices.push_back(i);
+        }
+        if (m_entries.empty()) {
+            error = "no game in the ORE";
+            return false;
+        }
+        return true;
+    }
+
+    const char *kind() const override { return "ORE"; }
+
+    bool read(std::uint64_t offset, void *out, std::size_t size) override {
+        std::lock_guard lock(m_mutex);
+        const auto it = std::upper_bound(m_with_data.begin(), m_with_data.end(), offset,
+            [&](std::uint64_t at, std::size_t i) { return at < m_entries[i].offset; });
+        if (it == m_with_data.begin())
+            return false;
+        const std::size_t index = *std::prev(it);
+        const Entry &e = m_entries[index];
+        if (offset + size > e.offset + e.size)
+            return false;
+        return size == 0
+            || smelt_tree_read(m_ingot, m_indices[index], offset - e.offset, static_cast<std::uint8_t *>(out), size) == SMELT_OK;
+    }
+
+    // The game's NoNpDrm license, made from the card's RIF and the secret its dump's
+    // header keeps (a VCI's CMD56 keys, a PSV's their SHA-256), as installing a VCI
+    // makes it. Not for a BlackFin dump, which keeps no header
+    bool license(std::uint8_t out[0x200], std::string &error) {
+        std::lock_guard lock(m_mutex);
+        std::uint8_t header[0x200];
+        if (smelt_read(m_ingot, 0, header, sizeof(header)) != SMELT_OK) {
+            error = "cannot read the card's header";
+            return false;
+        }
+        std::uint8_t secret[0x20];
+        if (memcmp(header, "VCI", 4) == 0) {
+            unsigned int len = 0;
+            EVP_Digest(header + 0x10, 0x40, secret, &len, EVP_sha256(), nullptr);
+        } else if (memcmp(header, "PSV", 4) == 0)
+            memcpy(secret, header + 0x0C, sizeof(secret));
+        else {
+            error = "the game is encrypted, and its card's dump keeps no header (BlackFin) to make its license from";
+            return false;
+        }
+        std::uint8_t card[0x200];
+        if (m_license == SIZE_MAX || smelt_tree_read(m_ingot, m_license, 0, card, sizeof(card)) != SMELT_OK) {
+            error = "no license on the card";
+            return false;
+        }
+        if (!vci_nonpdrm_license(secret, card, out)) {
+            error = "cannot make the game's license from the card's";
+            return false;
+        }
+        return true;
+    }
+
+private:
+    smelt_ingot *m_ingot = nullptr;
+    std::string m_prefix; // app/<title id>/
+    std::vector<std::size_t> m_indices; // the tree's, beside m_entries
+    std::vector<std::size_t> m_with_data;
+    std::size_t m_license = SIZE_MAX; // the card's RIF, in the tree
+    std::mutex m_mutex;
+};
+#endif
+
+bool is_ore_path(const fs::path &path) {
+    return string_utils::tolower(path.extension().string()) == ".ore";
+}
+
 bool is_archive_path(const fs::path &path) {
     const std::string ext = string_utils::tolower(path.extension().string());
     return ext == ".vpk" || ext == ".zip";
@@ -586,9 +714,20 @@ std::optional<std::string> archive_prefix(const fs::path &path) {
     return best;
 }
 
-// A PKG, VPK or ZIP opened as a source of a content's files
+// A PKG, VPK, ZIP or ORE opened as a source of a content's files
 std::unique_ptr<Source> open_source(const fs::path &path, bool allow_dlc, std::string &error) {
     std::error_code ec;
+    if (is_ore_path(path)) {
+#ifdef HAVE_ORE
+        auto reader = std::make_unique<OreReader>();
+        if (!reader->open(path, error))
+            return nullptr;
+        return reader;
+#else
+        error = "this core is built without ORE support";
+        return nullptr;
+#endif
+    }
     if (fs::is_directory(path, ec)) {
         auto reader = std::make_unique<FolderReader>();
         if (!reader->open(path, error))
@@ -1711,6 +1850,40 @@ bool mount_archive(const fs::path &archive_path, const std::string &prefix, cons
     return true;
 }
 
+bool mount_ore(const fs::path &ore_path, const fs::path &app_dir, const std::string &zrif, std::string &error) {
+    unmount();
+    std::shared_ptr<Mount> m = build(ore_path, app_dir, zrif, app_dir.filename().string(), error);
+    if (!m)
+        return false;
+    start(std::move(m), app_dir);
+    return true;
+}
+
+bool is_ore(const fs::path &path) {
+    return is_ore_path(path);
+}
+
+bool ore_license(const fs::path &ore_path, std::string &license, std::string &error) {
+    license.clear();
+#ifdef HAVE_ORE
+    OreReader reader;
+    if (!reader.open(ore_path, error))
+        return false;
+    const auto &entries = reader.entries();
+    if (std::none_of(entries.begin(), entries.end(), [](const Source::Entry &e) { return string_utils::tolower(e.name).starts_with("sce_pfs/"); }))
+        return true;
+    std::uint8_t lic[0x200];
+    if (!reader.license(lic, error))
+        return false;
+    license.assign(reinterpret_cast<const char *>(lic), sizeof(lic));
+    return true;
+#else
+    (void)ore_path;
+    error = "this core is built without ORE support";
+    return false;
+#endif
+}
+
 namespace {
 
 // The game's folder served from its mount from now on: an update kept for it
@@ -1802,7 +1975,7 @@ bool pkg_sfo(const fs::path &pkg_path, std::vector<std::uint8_t> &sfo) {
     if (fs::is_directory(pkg_path, ec)) {
         return fs_utils::read_data(pkg_path / "sce_sys" / "param.sfo", sfo) && !sfo.empty();
     }
-    if (is_archive_path(pkg_path)) {
+    if (is_archive_path(pkg_path) || is_ore_path(pkg_path)) {
         auto reader = open_source(pkg_path, true, error);
         if (!reader)
             return false;

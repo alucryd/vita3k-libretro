@@ -33,6 +33,14 @@ bool mount_folder(const fs::path &dir, const fs::path &app_dir, const std::strin
 // ending in '/'); zrif only for an encrypted (NoNpDrm) game
 bool mount_archive(const fs::path &archive_path, const std::string &prefix, const fs::path &app_dir,
     const std::string &zrif, std::string &error);
+// A PS Vita game card's ORE run the same way, its game read out of it with libsmelt
+// (a core built with ORE support); zrif only for a game the ORE keeps encrypted
+bool mount_ore(const fs::path &ore_path, const fs::path &app_dir, const std::string &zrif, std::string &error);
+bool is_ore(const fs::path &path);
+// The license of an ORE's game, a work.bin's bytes, made from its card's: empty for a
+// game the ORE stores decrypted, which needs none. False, with the reason in error,
+// when it cannot be made
+bool ore_license(const fs::path &ore_path, std::string &license, std::string &error);
 
 // Persistent Cache: the blocks decrypted while a game runs are also written
 // under cache_root/<title id>, and read from there the next time, across
@@ -62,7 +70,7 @@ bool holes_supported(const fs::path &dir);
 bool install(const fs::path &pkg_path, const fs::path &dir, const std::string &zrif, std::string &error);
 
 // pkg_sfo, pkg_info, mount_update and mount_dlc take a VPK/ZIP or a folder as
-// well as a PKG
+// well as a PKG, pkg_sfo, pkg_info and install an ORE too
 bool is_archive(const fs::path &path);
 // The content's param.sfo
 bool pkg_sfo(const fs::path &pkg_path, std::vector<std::uint8_t> &sfo);
